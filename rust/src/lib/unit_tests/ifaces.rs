@@ -12,6 +12,62 @@ use crate::{
 };
 
 #[test]
+fn test_ipvlan_and_ip_tunnel_parent() {
+    for kind in ["ipvlan", "ip-tunnel"] {
+        let desired: Interfaces = serde_yaml::from_str(&format!(
+            "- name: child
+  type: {kind}
+  {kind}: {{base-iface: wan}}
+- name: dummy0
+  type: dummy
+  profile-name: wan"
+        ))
+        .unwrap();
+        let merged = MergedInterfaces::new(
+            desired,
+            Interfaces::new(),
+            Default::default(),
+            false,
+        )
+        .unwrap();
+        let child = &merged.kernel_ifaces["child"];
+        assert_eq!(child.merged.parent(), Some("dummy0"));
+        let apply = child.for_apply.as_ref().unwrap();
+        assert_eq!(apply.parent(), Some("dummy0"));
+        assert_eq!(apply.base_iface().up_priority, 1);
+        assert_eq!(child.for_verify.as_ref().unwrap().parent(), Some("dummy0"));
+
+        let desired = serde_yaml::from_str(&format!(
+            "- name: child
+  type: {kind}
+  {kind}: {{base-iface: dummy0}}
+- {{name: dummy0, type: dummy, state: absent}}"
+        ))
+        .unwrap();
+        let err = MergedInterfaces::new(
+            desired,
+            Interfaces::new(),
+            Default::default(),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+        assert!(err.msg().contains("parent dummy0"));
+    }
+}
+
+#[test]
+fn test_ip_tunnel_without_parent() {
+    let iface: Interface = serde_yaml::from_str(
+        "name: ipip0
+type: ip-tunnel
+ip-tunnel: {mode: ipip, remote: 192.0.2.1}",
+    )
+    .unwrap();
+    assert_eq!(iface.parent(), None);
+}
+
+#[test]
 fn test_resolve_unknown_type_absent_eth() {
     let mut cur_ifaces = Interfaces::new();
     cur_ifaces.push(new_eth_iface("eth2"));

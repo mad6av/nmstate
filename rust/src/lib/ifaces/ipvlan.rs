@@ -43,6 +43,16 @@ impl IpVlanInterface {
         Self::default()
     }
 
+    pub(crate) fn parent(&self) -> Option<&str> {
+        self.ipvlan.as_ref()?.base_iface.as_deref()
+    }
+
+    pub(crate) fn change_parent_name(&mut self, name: &str) {
+        if let Some(config) = self.ipvlan.as_mut() {
+            config.base_iface = Some(name.to_string());
+        }
+    }
+
     pub(crate) fn sanitize(
         &self,
         is_desired: bool,

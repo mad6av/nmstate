@@ -808,6 +808,8 @@ impl Interface {
             Interface::MacVtap(vtap) => vtap.parent(),
             Interface::InfiniBand(ib) => ib.parent(),
             Interface::MacSec(macsec) => macsec.parent(),
+            Interface::IpVlan(ipvlan) => ipvlan.parent(),
+            Interface::IpTunnel(tunnel) => tunnel.parent(),
             _ => None,
         }
     }
@@ -838,6 +840,10 @@ impl Interface {
             Interface::MacVlan(vlan) => vlan.change_parent_name(parent_name),
             Interface::MacVtap(vtap) => vtap.change_parent_name(parent_name),
             Interface::MacSec(macsec) => macsec.change_parent_name(parent_name),
+            Interface::IpVlan(ipvlan) => ipvlan.change_parent_name(parent_name),
+            Interface::IpTunnel(tunnel) => {
+                tunnel.change_parent_name(parent_name)
+            }
             _ => {
                 log::warn!(
                     "BUG: change_parent_name() invoked against unsupported \

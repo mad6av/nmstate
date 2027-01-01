@@ -48,6 +48,16 @@ impl IpTunnelInterface {
         Self::default()
     }
 
+    pub(crate) fn parent(&self) -> Option<&str> {
+        self.ip_tunnel.as_ref()?.base_iface.as_deref()
+    }
+
+    pub(crate) fn change_parent_name(&mut self, name: &str) {
+        if let Some(config) = self.ip_tunnel.as_mut() {
+            config.base_iface = Some(name.to_string());
+        }
+    }
+
     pub(crate) fn sanitize(
         &mut self,
         is_desired: bool,
