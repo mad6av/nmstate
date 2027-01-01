@@ -4,6 +4,7 @@ import json
 import os
 import pytest
 import re
+import socket
 import time
 import yaml
 from tempfile import NamedTemporaryFile
@@ -29,6 +30,7 @@ from .testlib.statelib import state_match
 from .testlib.statelib import show_only
 
 APPLY_CMD = ["nmstatectl", "apply"]
+COMBINED_CMD = APPLY_CMD + ["--resolve-dependencies"]
 SET_CMD = ["nmstatectl", "set"]
 SHOW_CMD = ["nmstatectl", "show"]
 CONFIRM_CMD = ["nmstatectl", "commit"]
@@ -302,6 +304,290 @@ def test_apply_nested_parents_children_first(apply_interfaces, child):
     )
     _assert_activation_order(result[2], ["bond0", "vlan100", child["name"]])
     assertlib.assert_state_match(state)
+
+
+def _write_doc(tmp_path, filename, state):
+    path = tmp_path / filename
+    path.write_text(yaml.safe_dump(state))
+    return str(path)
+
+
+def _write_state(tmp_path, filename, *interfaces):
+    return _write_doc(tmp_path, filename, {"interfaces": list(interfaces)})
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_combined_apply_bond_vlan(tmp_path, apply_interfaces, reverse):
+    bond = _bond()
+    vlan = _vlan()
+    apply_interfaces.extend([vlan, bond])
+    files = [
+        _write_state(tmp_path, "a-vlan.yml", vlan),
+        _write_state(tmp_path, "z-bond.yml", bond),
+    ]
+    if reverse:
+        files.reverse()
+    cmd = COMBINED_CMD + files
+    _, _, log = cmdlib.exec_cmd(cmd, check=True)
+    _assert_activation_order(log, ["bond0", "vlan100"])
+    assert log.count("Created checkpoint ") == 1
+    assertlib.assert_state_match({"interfaces": apply_interfaces})
+
+    indexes = [socket.if_nametoindex(i["name"]) for i in apply_interfaces]
+    cmdlib.exec_cmd(cmd, check=True)
+    assert indexes == [
+        socket.if_nametoindex(i["name"]) for i in apply_interfaces
+    ]
+    assertlib.assert_state_match({"interfaces": apply_interfaces})
+
+
+def test_combined_apply_existing_parent(tmp_path, apply_interfaces):
+    bond = _bond()
+    vlan = _vlan()
+    apply_interfaces.extend([vlan, bond])
+    libnmstate.apply({"interfaces": [bond]})
+    index = socket.if_nametoindex("bond0")
+    path = _write_state(tmp_path, "vlan.yml", vlan)
+    cmdlib.exec_cmd(COMBINED_CMD + [path], check=True)
+    assert socket.if_nametoindex("bond0") == index
+    assertlib.assert_state_match({"interfaces": apply_interfaces})
+
+
+def test_combined_apply_interdependent_files(tmp_path, apply_interfaces):
+    bond0 = _bond(ports=["eth1"])
+    bond1 = _bond("bond1", ["eth2"])
+    vlan100 = _vlan()
+    vlan200 = _vlan("vlan200", "bond1", 200)
+    apply_interfaces.extend([vlan100, vlan200, bond0, bond1])
+    files = [
+        _write_state(tmp_path, "first.yml", vlan200, bond0),
+        _write_state(tmp_path, "second.yml", vlan100, bond1),
+    ]
+    _, _, log = cmdlib.exec_cmd(COMBINED_CMD + files, check=True)
+    assert log.count("Created checkpoint ") == 1
+    assert "Will retry activation" not in log
+    assertlib.assert_state_match({"interfaces": apply_interfaces})
+
+
+def test_combined_apply_veth_peer_parent(tmp_path, apply_interfaces):
+    veth = {
+        "name": "zveth",
+        "type": "veth",
+        "state": "up",
+        "veth": {"peer": "mvrvetb"},
+    }
+    vlan = _vlan("avlan", "mvrvetb", 77)
+    apply_interfaces.extend([vlan, veth])
+    files = [
+        _write_state(tmp_path, "a.yml", veth),
+        _write_state(tmp_path, "b.yml", vlan),
+    ]
+    _, _, log = cmdlib.exec_cmd(COMBINED_CMD + files, check=True)
+    activated = re.findall(r"Activating connection [^:]+: ([^/\n]+)/", log)
+    assert [n for n in activated if n in ("zveth", "avlan")] == [
+        "zveth",
+        "avlan",
+    ]
+    assert log.count("Created checkpoint ") == 1
+    assertlib.assert_state_match({"interfaces": [vlan]})
+
+
+@pytest.mark.parametrize("second_key", ["bond", "link-aggregation"])
+def test_combined_apply_bond_alias(tmp_path, apply_interfaces, second_key):
+    apply_interfaces.append(_bond())
+    first = {
+        "name": "bond0",
+        "type": "bond",
+        "state": "up",
+        "bond": {"mode": "active-backup", "port": ["eth1", "eth2"]},
+    }
+    second = {
+        "name": "bond0",
+        "type": "bond",
+        "state": "up",
+        second_key: {"mode": "active-backup", "port": ["eth2", "eth1"]},
+    }
+    files = [
+        _write_state(tmp_path, "a.yml", first),
+        _write_state(tmp_path, "b.yml", second),
+    ]
+    cmdlib.exec_cmd(COMBINED_CMD + files, check=True)
+    assertlib.assert_state_match({"interfaces": [_bond()]})
+
+
+def test_combined_apply_dns_clear(tmp_path, eth1_up):
+    try:
+        libnmstate.apply(
+            {
+                DNS.KEY: {
+                    DNS.CONFIG: {
+                        DNS.SEARCH: ["old.example"],
+                        DNS.OPTIONS: ["rotate"],
+                    }
+                },
+                "interfaces": [
+                    {
+                        "name": "eth1",
+                        "type": "ethernet",
+                        "state": "up",
+                        "ipv4": {
+                            "enabled": True,
+                            "dhcp": False,
+                            "address": [
+                                {"ip": "192.0.2.251", "prefix-length": 24}
+                            ],
+                        },
+                    }
+                ],
+            }
+        )
+        clear_all = _write_doc(tmp_path, "a.yml", {DNS.KEY: {DNS.CONFIG: {}}})
+        conflict_srv = _write_doc(
+            tmp_path,
+            "b-conflict.yml",
+            {DNS.KEY: {DNS.CONFIG: {DNS.SERVER: ["192.0.2.53"]}}},
+        )
+        rc, _, log = cmdlib.exec_cmd(COMBINED_CMD + [clear_all, conflict_srv])
+        assert rc != cmdlib.RC_SUCCESS
+        assert "Created checkpoint " not in log
+        assert "a.yml" in log and "b-conflict.yml" in log
+
+        clear_srv = _write_doc(
+            tmp_path, "b.yml", {DNS.KEY: {DNS.CONFIG: {DNS.SERVER: []}}}
+        )
+        cmdlib.exec_cmd(COMBINED_CMD + [clear_all, clear_srv], check=True)
+        dns_cfg = libnmstate.show()[DNS.KEY][DNS.CONFIG]
+        assert not dns_cfg.get(DNS.SERVER)
+        assert not dns_cfg.get(DNS.SEARCH)
+        assert not dns_cfg.get(DNS.OPTIONS)
+    finally:
+        libnmstate.apply({DNS.KEY: {DNS.CONFIG: {}}})
+
+
+@pytest.mark.parametrize(
+    "first_name,first,second_name,second,present,absent",
+    [
+        (
+            "first.yml",
+            _bond(),
+            "second.yml",
+            _vlan(base="missing0"),
+            ["vlan100", "missing0", "second.yml"],
+            ["first.yml"],
+        ),
+        (
+            "first.yml",
+            _bond(ports=["vlan100"]),
+            "second.yml",
+            _vlan(),
+            ["bond0 -> vlan100 -> bond0"],
+            [],
+        ),
+        (
+            "first.yml",
+            dict(_bond(), mtu=1500),
+            "second.yml",
+            {"name": "bond0", "mtu": 9000},
+            ["bond0", "mtu", "1500", "9000", "first.yml", "second.yml"],
+            [],
+        ),
+        (
+            "a.yml",
+            {
+                "name": "br0",
+                "type": "ovs-bridge",
+                "ovs-db": {"external_ids": {}},
+            },
+            "b.yml",
+            {
+                "name": "br0",
+                "type": "ovs-bridge",
+                "ovs-db": {"external_ids": {"owner": "team"}},
+            },
+            ["br0", "external_ids", "owner", "a.yml", "b.yml"],
+            [],
+        ),
+        (
+            "a.yml",
+            {"name": "mvrmissing", "type": "dummy", "state": "ignore"},
+            "b.yml",
+            _vlan("mvrvlan", "mvrmissing", 77),
+            ["mvrvlan", "mvrmissing", "b.yml"],
+            ["a.yml"],
+        ),
+        (
+            "a-mtu.yml",
+            {"name": "mvrbond", "type": "bond", "mtu": 1500},
+            "z-ports.yml",
+            {
+                "name": "mvrbond",
+                "type": "bond",
+                "link-aggregation": {
+                    "mode": "active-backup",
+                    "ports-config": [{"name": "mvrmissing"}],
+                },
+            },
+            ["mvrbond", "mvrmissing", "z-ports.yml"],
+            ["a-mtu.yml"],
+        ),
+    ],
+)
+def test_combined_apply_validation(
+    tmp_path,
+    apply_interfaces,
+    first_name,
+    first,
+    second_name,
+    second,
+    present,
+    absent,
+):
+    apply_interfaces.extend([_vlan(), _bond()])
+    files = [
+        _write_state(tmp_path, first_name, first),
+        _write_state(tmp_path, second_name, second),
+    ]
+    ports = show_only(("eth1", "eth2"))["interfaces"]
+    rc, _, log = cmdlib.exec_cmd(COMBINED_CMD + files)
+    assert rc != cmdlib.RC_SUCCESS
+    assert "Created checkpoint " not in log
+    for text in present:
+        assert text in log
+    for text in absent:
+        assert text not in log
+    assertlib.assert_absent("bond0", "vlan100", "br0", "mvrvlan", "mvrbond")
+    assertlib.assert_state_match({"interfaces": ports})
+
+
+def test_ordinary_apply_separate_checkpoints(tmp_path, apply_interfaces):
+    bond = _bond()
+    vlan = _vlan()
+    apply_interfaces.extend([vlan, bond])
+    files = [
+        _write_state(tmp_path, "z-bond.yml", bond),
+        _write_state(tmp_path, "a-vlan.yml", vlan),
+    ]
+    _, _, log = cmdlib.exec_cmd(APPLY_CMD + files, check=True)
+    assert log.count("Created checkpoint ") == 2
+    assertlib.assert_state_match({"interfaces": apply_interfaces})
+
+
+def test_ordinary_apply_stops_at_first_error(tmp_path, apply_interfaces):
+    bond = _bond()
+    vlan = _vlan()
+    apply_interfaces.extend([vlan, bond])
+    invalid = tmp_path / "invalid.yml"
+    invalid.write_text("interfaces: [")
+    files = [
+        _write_state(tmp_path, "bond.yml", bond),
+        str(invalid),
+        _write_state(tmp_path, "vlan.yml", vlan),
+    ]
+    rc, _, log = cmdlib.exec_cmd(APPLY_CMD + files)
+    assert rc != cmdlib.RC_SUCCESS
+    assert log.count("Created checkpoint ") == 1
+    assertlib.assert_state_match({"interfaces": [bond]})
+    assertlib.assert_absent("vlan100")
 
 
 def test_validate_with_file_state():

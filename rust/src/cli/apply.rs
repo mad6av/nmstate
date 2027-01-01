@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::{Read, Write, stdin, stdout},
+    io::{Write, stdin, stdout},
     process::{Command, Stdio},
     str::FromStr,
 };
@@ -16,27 +16,46 @@ const DEFAULT_TIMEOUT: u32 = 60;
 pub(crate) fn apply_from_stdin(
     matches: &clap::ArgMatches,
 ) -> Result<String, CliError> {
-    apply(&mut stdin(), matches)
+    apply(matches, || state_from_fd(&mut stdin()))
 }
 
 pub(crate) fn apply_from_files(
     file_paths: &[&str],
     matches: &clap::ArgMatches,
 ) -> Result<String, CliError> {
+    if matches.get_flag("RESOLVE_DEPENDENCIES") {
+        return apply(matches, || combined_state(file_paths));
+    }
     let mut ret = String::new();
     for file_path in file_paths {
-        ret += &apply(&mut std::fs::File::open(file_path)?, matches)?;
+        let mut file = File::open(file_path)?;
+        ret += &apply(matches, || state_from_fd(&mut file))?;
     }
     Ok(ret)
 }
 
-pub(crate) fn apply<R>(
-    reader: &mut R,
+fn combined_state(file_paths: &[&str]) -> Result<NetworkState, CliError> {
+    if file_paths.contains(&"-") {
+        return Err("--resolve-dependencies does not accept stdin".into());
+    }
+    let mut documents = Vec::new();
+    for path in file_paths {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| CliError::from(format!("{path}: {e}")))?;
+        documents.push(text.replace('\u{a0}', " "));
+    }
+    let files: Vec<_> = file_paths
+        .iter()
+        .copied()
+        .zip(documents.iter().map(String::as_str))
+        .collect();
+    Ok(NetworkState::combine(&files)?)
+}
+
+fn apply(
     matches: &clap::ArgMatches,
-) -> Result<String, CliError>
-where
-    R: Read,
-{
+    read_state: impl FnOnce() -> Result<NetworkState, CliError>,
+) -> Result<String, CliError> {
     let kernel_only = matches.get_flag("KERNEL");
     let no_verify = matches.get_flag("NO_VERIFY");
     let no_commit = matches.get_flag("NO_COMMIT");
@@ -62,7 +81,7 @@ where
     } else {
         DEFAULT_TIMEOUT
     };
-    let mut net_state = state_from_fd(reader)?;
+    let mut net_state = read_state()?;
     net_state.set_kernel_only(kernel_only);
     net_state.set_verify_change(!no_verify);
     net_state.set_commit(!no_commit);
@@ -273,6 +292,92 @@ async fn apply_state_async(
                     Ok(net_state.clone())
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RESOLVE: &str = "--resolve-dependencies";
+
+    #[test]
+    fn test_combined_apply_arguments() {
+        let args = crate::command()
+            .try_get_matches_from([
+                "nmstatectl",
+                "apply",
+                RESOLVE,
+                "--no-commit",
+                "--timeout",
+                "90",
+                "--memory-only",
+                "--no-verify",
+                "--show-secrets",
+                "vlan.yml",
+                "bond.yml",
+            ])
+            .unwrap();
+        let args = args.subcommand_matches("apply").unwrap();
+        assert!(args.get_flag("RESOLVE_DEPENDENCIES"));
+        assert!(args.get_flag("NO_COMMIT"));
+        assert!(args.get_flag("NO_VERIFY"));
+        assert!(args.get_flag("SHOW_SECRETS"));
+        assert!(args.get_flag("MEMORY_ONLY"));
+        assert_eq!(args.get_one::<String>("TIMEOUT").unwrap(), "90");
+        let files: Vec<_> = args
+            .get_many::<String>("STATE_FILE")
+            .unwrap()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(files, ["vlan.yml", "bond.yml"]);
+    }
+
+    #[test]
+    fn test_combined_apply_requires_named_files() {
+        let err = crate::command()
+            .try_get_matches_from(["nmstatectl", "apply", RESOLVE])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        let args = crate::command()
+            .try_get_matches_from(["nmstatectl", "apply", RESOLVE, "a.yml"])
+            .unwrap();
+        let args = args.subcommand_matches("apply").unwrap();
+        for paths in [&["-"][..], &["-", "a.yml"], &["a.yml", "-"]] {
+            let err = apply_from_files(paths, args).unwrap_err();
+            assert!(err.error_msg.contains("stdin"));
+        }
+    }
+
+    #[test]
+    fn test_combined_apply_rejects_kernel() {
+        for kernel in ["-k", "--kernel"] {
+            let err = crate::command()
+                .try_get_matches_from([
+                    "nmstatectl",
+                    "apply",
+                    kernel,
+                    RESOLVE,
+                    "a.yml",
+                ])
+                .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn test_ordinary_apply_arguments() {
+        for paths in [&[][..], &["-"], &["a.yml", "b.yml"]] {
+            let args = crate::command()
+                .try_get_matches_from(
+                    ["nmstatectl", "apply", "--kernel"]
+                        .into_iter()
+                        .chain(paths.iter().copied()),
+                )
+                .unwrap();
+            let args = args.subcommand_matches("apply").unwrap();
+            assert!(!args.get_flag("RESOLVE_DEPENDENCIES"));
         }
     }
 }

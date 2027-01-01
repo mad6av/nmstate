@@ -71,15 +71,7 @@ const SUB_CMD_GEN_REVERT: &str = "gr";
 const SUB_CMD_STATISTIC: &str = "statistic";
 const SUB_CMD_VALIDATE: &str = "validate";
 
-fn main() {
-    let argv: Vec<String> = std::env::args().collect();
-    if argv[0].ends_with("-autoconf") {
-        print_result_and_exit(autoconf(argv.as_slice()));
-    }
-    if argv.get(1) == Some(&"autoconf".to_string()) {
-        print_result_and_exit(autoconf(&argv[1..]));
-    }
-
+fn command() -> clap::Command {
     let mut app = clap::Command::new(APP_NAME)
         .version(clap::crate_version!())
         .author("Gris Ge <fge@redhat.com>")
@@ -145,6 +137,17 @@ fn main() {
                 .about("Apply network state or network policy")
                 .alias("a")
                 .alias("set")
+                .arg(
+                    clap::Arg::new("RESOLVE_DEPENDENCIES")
+                        .long("resolve-dependencies")
+                        .action(clap::ArgAction::SetTrue)
+                        .requires("STATE_FILE")
+                        .conflicts_with("KERNEL")
+                        .help(
+                            "Combine named files, check dependencies and \
+                             apply once with a single checkpoint",
+                        ),
+                )
                 .arg(
                     clap::Arg::new("STATE_FILE")
                         .required(false)
@@ -459,7 +462,19 @@ fn main() {
                 .hide(true),
         );
     };
-    let matches = app.get_matches_mut();
+    app
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv[0].ends_with("-autoconf") {
+        print_result_and_exit(autoconf(argv.as_slice()));
+    }
+    if argv.get(1) == Some(&"autoconf".to_string()) {
+        print_result_and_exit(autoconf(&argv[1..]));
+    }
+
+    let matches = command().get_matches();
     let (log_module_filters, log_level) = match matches.get_count("verbose") {
         0 => (vec!["nmstate", "nm_dbus"], LevelFilter::Info),
         1 => (vec!["nmstate", "nm_dbus"], LevelFilter::Debug),
@@ -494,7 +509,9 @@ fn main() {
         if let Some(file_paths) = matches.get_many::<String>("STATE_FILE") {
             let file_paths: Vec<&str> =
                 file_paths.map(String::as_str).collect();
-            if file_paths.first() == Some(&"-") {
+            if file_paths.first() == Some(&"-")
+                && !matches.get_flag("RESOLVE_DEPENDENCIES")
+            {
                 print_result_and_exit(apply_from_stdin(matches));
             } else {
                 print_result_and_exit(apply_from_files(&file_paths, matches));

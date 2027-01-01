@@ -1,0 +1,10 @@
+---
+interfaces:
+  - name: bond0
+    type: bond
+    state: up
+    link-aggregation:
+      mode: active-backup
+      port:
+        - eth1
+        - eth2

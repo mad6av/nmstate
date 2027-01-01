@@ -1,0 +1,8 @@
+---
+interfaces:
+  - name: vlan100
+    type: vlan
+    state: up
+    vlan:
+      base-iface: bond0
+      id: 100

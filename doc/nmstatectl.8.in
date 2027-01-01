@@ -11,6 +11,8 @@ nmstatectl \- A nmstate command line tool
 .br
 .B nmstatectl apply \fISTATE_FILE_PATH\fR [\fIOPTIONS\fR]
 .br
+.B nmstatectl apply \-\-resolve\-dependencies \fISTATE_FILE_PATH\fR ...
+.br
 .B nmstatectl edit \fR[\fIINTERFACE_NAME\fR] [\fIOPTIONS\fR]
 .br
 .B nmstatectl gc \fR[\fISTATE_FILE_PATH\fR] [\fIOPTIONS\fR]
@@ -75,6 +77,20 @@ By default, if the network state after state applied is not identical to the
 desired state, \fBnmstatectl\fR rollbacks to the state before \fBset\fR
 command. Use the \fB--no-verify\fR argument to skip the verification.
 \fBnmstatectl a\fR is an aliased command for \fBnmstatectl apply\fR.
+.PP
+By default, \fBapply\fR processes files in argument order. If a file fails,
+processing stops and changes committed by earlier files remain in effect.
+.PP
+Use \fB\-\-resolve\-dependencies\fR to combine files into one desired state.
+For example, the following command activates the bond before its VLAN:
+.EX
+nmstatectl apply \-\-resolve\-dependencies vlan100.yml bond0.yml
+.EE
+.PP
+Conflicting settings, missing parents and dependency cycles cause an error
+before any changes are applied. Combined apply uses one NetworkManager
+checkpoint. On failure, nmstate asks NetworkManager to roll it back.
+Global OVSDB settings are written separately and can remain changed.
 .RE
 .PP
 .B edit
@@ -154,6 +170,9 @@ Showing with the secrets. By default, nmstate is masking the passwords by
 \fI<_password_hid_by_nmstate>\fR.
 .RE
 
+.IP \fB\-\-resolve\-dependencies\fR
+Apply one or more named files together in dependency order.
+This option cannot be used with standard input or \fB\-\-kernel\fR.
 .IP \fB--no-verify
 skip the desired network state verification.
 .IP \fB--no-commit
