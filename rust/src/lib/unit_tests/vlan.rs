@@ -23,6 +23,100 @@ vlan:
 }
 
 #[test]
+fn test_stacked_parent_priorities() {
+    let stack = [
+        "name: bond0, type: bond, link-aggregation: {mode: active-backup}",
+        "name: vlan100, type: vlan, vlan: {base-iface: bond0, id: 100}",
+        "name: cust10, type: vlan, vlan: {base-iface: vlan100, id: 10}",
+        "name: b, type: vlan, vlan: {base-iface: cust10, id: 11}",
+        "name: a, type: vlan, vlan: {base-iface: b, id: 12}",
+        "name: app0, type: ipvlan, ipvlan: {base-iface: vlan100, mode: l2}",
+    ];
+    for order in [
+        &[1, 0][..],
+        &[0, 1, 2],
+        &[2, 1, 0],
+        &[4, 3, 2, 1, 0],
+        &[0, 1, 5],
+        &[5, 1, 0],
+    ] {
+        let mut desired = Interfaces::new();
+        for &index in order {
+            desired.push(
+                serde_yaml::from_str(&format!("{{{}}}", stack[index])).unwrap(),
+            );
+        }
+        let merged = MergedInterfaces::new(
+            desired,
+            Interfaces::new(),
+            Default::default(),
+            false,
+        )
+        .unwrap();
+        for iface in merged.kernel_ifaces.values() {
+            let priority = match iface.merged.name() {
+                "bond0" => 0,
+                "vlan100" => 1,
+                "cust10" | "app0" => 2,
+                "b" => 3,
+                "a" => 4,
+                name => panic!("Unexpected interface {name}"),
+            };
+            assert_eq!(
+                iface.for_apply.as_ref().unwrap().base_iface().up_priority,
+                priority,
+                "{} in {order:?}",
+                iface.merged.name(),
+            );
+        }
+    }
+}
+
+#[test]
+fn test_independent_stacks_in_interleaved_order() {
+    let desired = serde_yaml::from_str(
+        "
+         - {name: v1, type: vlan, vlan: {base-iface: b2, id: 1}}
+         - {name: b1, type: bond, link-aggregation: {mode: active-backup}}
+         - {name: b2, type: bond, link-aggregation: {mode: active-backup}}
+         - {name: v2, type: vlan, vlan: {base-iface: b1, id: 2}}",
+    )
+    .unwrap();
+    let merged = MergedInterfaces::new(
+        desired,
+        Interfaces::new(),
+        Default::default(),
+        false,
+    )
+    .unwrap();
+    for (name, priority) in [("b1", 0), ("b2", 0), ("v1", 1), ("v2", 1)] {
+        let iface = merged.kernel_ifaces[name].for_apply.as_ref().unwrap();
+        assert_eq!(iface.base_iface().up_priority, priority);
+    }
+}
+
+#[test]
+fn test_vlan_over_implicit_veth_peer_priority() {
+    let desired = serde_yaml::from_str(
+        "
+         - {name: avlan, type: vlan, vlan: {base-iface: vetb, id: 77}}
+         - {name: zveth, type: veth, veth: {peer: vetb}}",
+    )
+    .unwrap();
+    let merged = MergedInterfaces::new(
+        desired,
+        Interfaces::new(),
+        Default::default(),
+        false,
+    )
+    .unwrap();
+    for (name, priority) in [("zveth", 0), ("avlan", 1)] {
+        let iface = merged.kernel_ifaces[name].for_apply.as_ref().unwrap();
+        assert_eq!(iface.base_iface().up_priority, priority);
+    }
+}
+
+#[test]
 fn test_vlan_get_parent_up_priority_plus_one() {
     let desired: Interfaces = serde_yaml::from_str(
         r"---

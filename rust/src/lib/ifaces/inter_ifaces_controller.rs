@@ -498,59 +498,6 @@ impl MergedInterfaces {
             }
         }
 
-        // If not remaining unknown up_priority, we set up the parent/child
-        // up_priority
-        if ret {
-            for (iface_name, iface_type) in &self.insert_order {
-                let iface = match self.get_iface(iface_name, iface_type.clone())
-                {
-                    Some(i) => {
-                        if let Some(i) = i.for_apply.as_ref() {
-                            i
-                        } else {
-                            continue;
-                        }
-                    }
-                    None => continue,
-                };
-                if !iface.is_up() {
-                    continue;
-                }
-                // An OVS interface is the only kind of interface for which the
-                // parent is also the controller, and that relationship was
-                // already processed by the controller pass above. Also, the
-                // parent lookup below only searches kernel_ifaces, while the
-                // OVS bridge is a userspace interface.
-                if iface.iface_type() == InterfaceType::OvsInterface {
-                    continue;
-                }
-                let Some(parent) = iface.parent() else {
-                    continue;
-                };
-                let Some(parent_iface) = self.kernel_ifaces.get(parent) else {
-                    continue;
-                };
-                let parent_key =
-                    (parent.to_string(), parent_iface.merged.iface_type());
-                if let Some(parent_priority) =
-                    pending_changes.get(&parent_key).cloned()
-                {
-                    pending_changes.insert(
-                        (iface_name.to_string(), iface.iface_type()),
-                        parent_priority + 1,
-                    );
-                } else if let Some(parent_apply) =
-                    parent_iface.for_apply.as_ref()
-                    && parent_apply.base_iface().is_up_priority_valid()
-                {
-                    pending_changes.insert(
-                        (iface_name.to_string(), iface.iface_type()),
-                        parent_apply.base_iface().up_priority + 1,
-                    );
-                }
-            }
-        }
-
         log::debug!("Pending kernel up priority changes {pending_changes:?}");
         for ((iface_name, iface_type), priority) in pending_changes.iter() {
             let iface = if iface_type.is_userspace() {
@@ -565,7 +512,75 @@ impl MergedInterfaces {
             }
         }
 
+        if ret {
+            self.set_parent_up_priorities();
+        }
         ret
+    }
+
+    // A port can also have a base interface. Retain its controller priority
+    // as a lower bound and propagate priorities from the base upwards. A
+    // cycle never becomes ready and keeps the controller pass priorities.
+    fn set_parent_up_priorities(&mut self) {
+        let mut veth_peers: HashMap<&str, &str> = HashMap::new();
+        for (name, iface) in &self.kernel_ifaces {
+            if let Some(Interface::Ethernet(eth)) =
+                iface.for_apply.as_ref().filter(|i| i.is_up())
+                && let Some(peer) = eth
+                    .veth
+                    .as_ref()
+                    .map(|v| v.peer.as_str())
+                    .filter(|p| !p.is_empty())
+                && !self.kernel_ifaces.contains_key(peer)
+            {
+                veth_peers.insert(peer, name.as_str());
+            }
+        }
+        let mut children: HashMap<&str, Vec<(&str, u32)>> = HashMap::new();
+        let mut ready = Vec::new();
+        for (name, iface) in &self.kernel_ifaces {
+            let Some(apply) = iface.for_apply.as_ref().filter(|i| i.is_up())
+            else {
+                continue;
+            };
+            let entry = (name.as_str(), apply.base_iface().up_priority);
+            // The parent of an OVS interface is its userspace controller.
+            if apply.iface_type() != InterfaceType::OvsInterface
+                && let Some(parent) = iface.merged.parent()
+                && let Some(parent) = self
+                    .kernel_ifaces
+                    .get(parent)
+                    .filter(|p| {
+                        p.for_apply.as_ref().is_some_and(Interface::is_up)
+                    })
+                    .map(|_| parent)
+                    .or_else(|| veth_peers.get(parent).copied())
+            {
+                children.entry(parent).or_default().push(entry);
+            } else {
+                ready.push(entry);
+            }
+        }
+
+        let mut changes = Vec::new();
+        while let Some((name, priority)) = ready.pop() {
+            if let Some(dependents) = children.remove(name) {
+                for (child, minimum) in dependents {
+                    let next = (priority + 1).max(minimum);
+                    changes.push((child.to_string(), next));
+                    ready.push((child, next));
+                }
+            }
+        }
+        for (name, priority) in changes {
+            if let Some(apply) = self
+                .kernel_ifaces
+                .get_mut(&name)
+                .and_then(|i| i.for_apply.as_mut())
+            {
+                apply.base_iface_mut().up_priority = priority;
+            }
+        }
     }
 
     pub(crate) fn check_overbook_ports(&self) -> Result<(), NmstateError> {

@@ -3,6 +3,7 @@
 import json
 import os
 import pytest
+import re
 import time
 import yaml
 from tempfile import NamedTemporaryFile
@@ -20,6 +21,7 @@ from libnmstate.schema import RouteRule
 
 from .testlib import assertlib
 from .testlib import cmdlib
+from .testlib.env import nm_minor_version
 from .testlib.examplelib import example_state
 from .testlib.examplelib import find_examples_dir
 from .testlib.examplelib import load_example
@@ -234,6 +236,72 @@ def test_apply_command_with_two_states():
 
     assert rc == cmdlib.RC_SUCCESS, cmdlib.format_exec_cmd_result(ret)
     assertlib.assert_absent("linux-br0")
+
+
+def _bond(name="bond0", ports=("eth1", "eth2")):
+    return {
+        "name": name,
+        "type": "bond",
+        "state": "up",
+        "link-aggregation": {"mode": "active-backup", "port": list(ports)},
+    }
+
+
+def _vlan(name="vlan100", base="bond0", vlan_id=100):
+    return {
+        "name": name,
+        "type": "vlan",
+        "state": "up",
+        "vlan": {"base-iface": base, "id": vlan_id},
+    }
+
+
+@pytest.fixture
+def apply_interfaces(eth1_up, eth2_up):
+    interfaces = []
+    yield interfaces
+    libnmstate.apply(
+        {
+            "interfaces": [
+                {"name": i["name"], "type": i["type"], "state": "absent"}
+                for i in interfaces
+            ]
+        }
+    )
+
+
+def _assert_activation_order(log, expected):
+    assert "Will retry activation" not in log
+    activated = re.findall(r"Activating connection [^:]+: ([^/\n]+)/", log)
+    assert [name for name in activated if name in expected] == expected
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        _vlan("cust10", "vlan100", 10),
+        pytest.param(
+            {
+                "name": "app0",
+                "type": "ipvlan",
+                "state": "up",
+                "ipvlan": {"base-iface": "vlan100", "mode": "l2"},
+            },
+            marks=pytest.mark.skipif(
+                nm_minor_version() < 51, reason="IPVLAN requires NM 1.51+"
+            ),
+        ),
+    ],
+)
+def test_apply_nested_parents_children_first(apply_interfaces, child):
+    apply_interfaces.extend([child, _vlan(), _bond()])
+    state = {"interfaces": apply_interfaces}
+    result = cmdlib.exec_cmd(APPLY_CMD, stdin=yaml.safe_dump(state).encode())
+    assert result[0] == cmdlib.RC_SUCCESS, cmdlib.format_exec_cmd_result(
+        result
+    )
+    _assert_activation_order(result[2], ["bond0", "vlan100", child["name"]])
+    assertlib.assert_state_match(state)
 
 
 def test_validate_with_file_state():
