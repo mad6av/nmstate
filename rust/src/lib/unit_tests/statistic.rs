@@ -17,6 +17,58 @@ const CUR_STATE_STR: &str = r"---
       mac-address: 01:23:45:67:89:AC";
 
 #[test]
+fn test_statistic_vlan_cycle() {
+    let state = NetworkState::new_from_yaml(
+        "interfaces:
+        - name: vlan100
+          type: vlan
+          vlan: {id: 100, base-iface: vlan200}
+        - name: vlan200
+          type: vlan
+          vlan: {id: 200, base-iface: vlan100}",
+    )
+    .unwrap();
+    let stat = state.statistic(&NetworkState::new()).unwrap();
+    assert_eq!(stat.topology, ["vlan -> vlan"]);
+}
+
+#[test]
+fn test_statistic_bond_vlan_cycle() {
+    let state = NetworkState::new_from_yaml(
+        "interfaces:
+        - name: bond0
+          type: bond
+          link-aggregation: {mode: active-backup, port: [vlan100]}
+        - name: vlan100
+          type: vlan
+          vlan: {id: 100, base-iface: bond0}",
+    )
+    .unwrap();
+    let stat = state.statistic(&NetworkState::new()).unwrap();
+    assert_eq!(stat.topology, ["bond -> vlan -> bond"]);
+}
+
+#[test]
+fn test_statistic_bridge_port_cycle() {
+    // Exercise topology traversal independently of controller validation.
+    let mut ifaces = crate::MergedInterfaces::default();
+    for (name, port) in [("br0", "br1"), ("br1", "br0")] {
+        let mut bridge = super::testlib::bridge_with_ports(name, &[port]);
+        bridge.base_iface_mut().controller = Some(port.to_string());
+        bridge.base_iface_mut().controller_type =
+            Some(InterfaceType::LinuxBridge);
+        ifaces.kernel_ifaces.insert(
+            name.to_string(),
+            crate::MergedInterface::new(Some(bridge), None).unwrap(),
+        );
+    }
+    assert_eq!(
+        ifaces.gen_topoligies(),
+        ["linux-bridge -> linux-bridge -> linux-bridge -> linux-bridge"]
+    );
+}
+
+#[test]
 fn test_statistic_topology_static_ip() {
     let desired: NetworkState = serde_yaml::from_str(
         r"---

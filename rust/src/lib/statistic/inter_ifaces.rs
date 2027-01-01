@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
+
 use crate::{InterfaceType, Interfaces, MergedInterface, MergedInterfaces};
+
+type Path<'a> = HashSet<(&'a str, InterfaceType)>;
 
 impl MergedInterfaces {
     pub(crate) fn gen_topoligies(&self) -> Vec<String> {
@@ -28,13 +32,16 @@ impl MergedInterfaces {
     }
 
     fn get_topoligy(&self, iface: &MergedInterface) -> Vec<String> {
-        let mut ret = self.get_superior_types(iface);
-        ret.push(iface.merged.iface_type().to_string());
-        ret.append(&mut self.get_subordinate_types(iface));
+        let mut ret = self.get_superior_types(iface, &mut Path::new());
+        ret.append(&mut self.get_subordinate_types(iface, &mut Path::new()));
         ret
     }
 
-    fn get_superior_types(&self, iface: &MergedInterface) -> Vec<String> {
+    fn get_superior_types<'a>(
+        &'a self,
+        iface: &'a MergedInterface,
+        path: &mut Path<'a>,
+    ) -> Vec<String> {
         let mut ret: Vec<String> = Vec::new();
         if iface.merged.iface_type() == InterfaceType::OvsInterface {
             if let Some(i) = iface.get_ip_topology() {
@@ -46,8 +53,9 @@ impl MergedInterfaces {
         ) {
             if let Some(ctrl_iface) =
                 self.get_iface(ctrl_name, ctrl_type.clone())
+                && path.insert((ctrl_iface.merged.name(), ctrl_type.clone()))
             {
-                ret.append(&mut self.get_superior_types(ctrl_iface));
+                ret.append(&mut self.get_superior_types(ctrl_iface, path));
                 ret.push(ctrl_type.to_string());
             }
         } else if let Some(i) = iface.get_ip_topology() {
@@ -56,10 +64,18 @@ impl MergedInterfaces {
         ret
     }
 
-    // To build up the topology, we are considering the vlan parent as
-    // an subordinate of VLAN.
-    fn get_subordinate_types(&self, iface: &MergedInterface) -> Vec<String> {
-        let mut ret: Vec<String> = Vec::new();
+    // Follow both base interfaces and ports. Track the current branch only:
+    // two ports can legitimately share the same base interface.
+    fn get_subordinate_types<'a>(
+        &'a self,
+        iface: &'a MergedInterface,
+        path: &mut Path<'a>,
+    ) -> Vec<String> {
+        let key = (iface.merged.name(), iface.merged.iface_type());
+        if !path.insert(key.clone()) {
+            return Vec::new();
+        }
+        let mut ret = vec![key.1.to_string()];
         if let Some(parent) = iface.merged.parent() {
             let parent_iface =
                 if iface.merged.iface_type() == InterfaceType::OvsInterface {
@@ -68,8 +84,7 @@ impl MergedInterfaces {
                     self.kernel_ifaces.get(parent)
                 };
             if let Some(parent_iface) = parent_iface {
-                ret.push(parent_iface.merged.iface_type().to_string());
-                ret.append(&mut self.get_subordinate_types(parent_iface));
+                ret.append(&mut self.get_subordinate_types(parent_iface, path));
             }
         } else if let Some(ports) = iface.merged.ports() {
             // for all the ports, we took the one holding the most complex
@@ -84,10 +99,8 @@ impl MergedInterfaces {
                     {
                         continue;
                     }
-                    let mut port_subs =
-                        vec![port_iface.merged.iface_type().to_string()];
-                    port_subs
-                        .append(&mut self.get_subordinate_types(port_iface));
+                    let port_subs =
+                        self.get_subordinate_types(port_iface, path);
                     if port_subs.len() > most_complex_top.len() {
                         most_complex_top = port_subs;
                     }
@@ -95,6 +108,7 @@ impl MergedInterfaces {
             }
             ret.append(&mut most_complex_top);
         }
+        path.remove(&key);
         ret
     }
 }
