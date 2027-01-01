@@ -25,6 +25,18 @@ impl NetworkStateTemplate {
         &self,
         capture_results: &HashMap<String, NetworkState>,
     ) -> Result<NetworkState, NmstateError> {
+        serde_json::from_value(serde_json::Value::Object(
+            self.resolve_fields(capture_results)?,
+        ))
+        .map_err(|e| {
+            NmstateError::new(ErrorKind::InvalidArgument, format!("{e}"))
+        })
+    }
+
+    pub(crate) fn resolve_fields(
+        &self,
+        capture_results: &HashMap<String, NetworkState>,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, NmstateError> {
         log::debug!("fill_with_captured_data {self:?} {capture_results:?}");
 
         let mut desire_state_value = self.0.clone();
@@ -38,12 +50,7 @@ impl NetworkStateTemplate {
             desire_state_value.insert(k, v);
         }
 
-        serde_json::from_value(serde_json::Value::from_iter(
-            desire_state_value.drain(),
-        ))
-        .map_err(|e| {
-            NmstateError::new(ErrorKind::InvalidArgument, format!("{e}"))
-        })
+        Ok(desire_state_value.into_iter().collect())
     }
 }
 

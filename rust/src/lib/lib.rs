@@ -83,6 +83,7 @@
 //! }
 //! ```
 
+mod combine;
 mod deserializer;
 mod dispatch;
 mod dns;

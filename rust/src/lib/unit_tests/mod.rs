@@ -9,6 +9,8 @@ mod bond;
 #[cfg(test)]
 mod bridge;
 #[cfg(test)]
+mod combine;
+#[cfg(test)]
 mod debug_trait;
 #[cfg(test)]
 mod dns;
