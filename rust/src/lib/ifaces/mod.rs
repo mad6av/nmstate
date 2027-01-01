@@ -4,6 +4,7 @@ mod alt_name;
 mod base;
 mod bond;
 mod bridge_vlan;
+mod dependencies;
 mod dummy;
 mod ethernet;
 mod ethtool;

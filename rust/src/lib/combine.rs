@@ -1,13 +1,171 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-use crate::{ErrorKind, InterfaceType, NetworkState, NmstateError};
+use crate::{ErrorKind, Interface, InterfaceType, NetworkState, NmstateError};
 
 type Object = Map<String, Value>;
 type Sources = HashMap<Vec<String>, String>;
+type Scope = (String, bool);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DependencyRole {
+    Parent,
+    Port,
+    Controller,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CombinedSources {
+    files: BTreeSet<String>,
+    ifaces: HashMap<Scope, String>,
+    roles: HashMap<(Scope, DependencyRole), String>,
+    targets: HashMap<(Scope, DependencyRole, String), String>,
+}
+
+impl CombinedSources {
+    fn record(
+        &mut self,
+        file: &str,
+        scope: Scope,
+        kind: InterfaceType,
+        iface: &Object,
+    ) {
+        self.ifaces
+            .entry(scope.clone())
+            .or_insert_with(|| file.to_string());
+        for value in iface.values() {
+            if let Some(base) = value.get("base-iface").and_then(Value::as_str)
+            {
+                self.roles.insert(
+                    (scope.clone(), DependencyRole::Parent),
+                    file.to_string(),
+                );
+                self.targets.insert(
+                    (scope.clone(), DependencyRole::Parent, base.to_string()),
+                    file.to_string(),
+                );
+            }
+        }
+        if iface.contains_key("vlan")
+            || iface.contains_key("ipvlan")
+            || (iface.contains_key("type")
+                && matches!(kind, InterfaceType::Vlan | InterfaceType::IpVlan))
+        {
+            self.roles
+                .entry((scope.clone(), DependencyRole::Parent))
+                .or_insert_with(|| file.to_string());
+        }
+        for section in ["link-aggregation", "bridge", "vrf"] {
+            let Some(config) = iface.get(section).and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for field in ["port", "ports-config"] {
+                let Some(items) = config.get(field).and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                self.roles.insert(
+                    (scope.clone(), DependencyRole::Port),
+                    file.to_string(),
+                );
+                for item in items {
+                    if let Some(bond_ports) = item
+                        .get("link-aggregation")
+                        .and_then(|b| b.get("port"))
+                        .and_then(Value::as_array)
+                    {
+                        for bp in bond_ports {
+                            if let Some(name) = port_name(bp) {
+                                self.targets.insert(
+                                    (
+                                        scope.clone(),
+                                        DependencyRole::Port,
+                                        name.to_string(),
+                                    ),
+                                    file.to_string(),
+                                );
+                            }
+                        }
+                    } else if let Some(name) = port_name(item) {
+                        self.targets.insert(
+                            (
+                                scope.clone(),
+                                DependencyRole::Port,
+                                name.to_string(),
+                            ),
+                            file.to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(hsr) = iface.get("hsr").and_then(Value::as_object) {
+            for field in ["port1", "port2"] {
+                if let Some(name) = hsr.get(field).and_then(Value::as_str) {
+                    self.roles.insert(
+                        (scope.clone(), DependencyRole::Port),
+                        file.to_string(),
+                    );
+                    self.targets.insert(
+                        (scope.clone(), DependencyRole::Port, name.to_string()),
+                        file.to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(ctrl) = iface
+            .get("controller")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+        {
+            self.roles.insert(
+                (scope.clone(), DependencyRole::Controller),
+                file.to_string(),
+            );
+            self.targets.insert(
+                (scope, DependencyRole::Controller, ctrl.to_string()),
+                file.to_string(),
+            );
+        }
+    }
+
+    pub(crate) fn file_for(
+        &self,
+        iface: &Interface,
+        target: &str,
+        role: DependencyRole,
+    ) -> String {
+        let scopes: Vec<Scope> = [
+            Some(iface.name()),
+            iface.base_iface().profile_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|name| (name.to_string(), iface.is_userspace()))
+        .collect();
+        scopes
+            .iter()
+            .find_map(|s| self.targets.get(&(s.clone(), role, target.into())))
+            .or_else(|| {
+                scopes
+                    .iter()
+                    .find_map(|s| self.roles.get(&(s.clone(), role)))
+            })
+            .or_else(|| scopes.iter().find_map(|s| self.ifaces.get(s)))
+            .cloned()
+            .unwrap_or_else(|| {
+                self.files
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+    }
+}
 
 fn invalid(msg: impl Into<String>) -> NmstateError {
     NmstateError::new(ErrorKind::InvalidArgument, msg.into())
@@ -115,6 +273,7 @@ fn parse_document(text: &str) -> Result<Object, NmstateError> {
 #[derive(Default)]
 struct Combined {
     state: Object,
+    iface_sources: CombinedSources,
     // Kernel interfaces share a namespace. Userspace interfaces, e.g.
     // an OVS bridge, can have the same name as a kernel interface.
     ifaces: BTreeMap<(String, Option<InterfaceType>), Object>,
@@ -129,6 +288,7 @@ impl Combined {
         mut doc: Object,
         types: &HashMap<String, InterfaceType>,
     ) -> Result<(), NmstateError> {
+        self.iface_sources.files.insert(file.to_string());
         doc.remove("description");
         if let Some(ifaces) = doc.remove("interfaces") {
             let mut seen = HashSet::new();
@@ -143,7 +303,8 @@ impl Combined {
                     iface.remove("type");
                     kind = types.get(&name).cloned().unwrap_or_default();
                 }
-                let key = (name.clone(), kind.is_userspace().then_some(kind));
+                let userspace = kind.is_userspace();
+                let key = (name.clone(), userspace.then_some(kind.clone()));
                 if !seen.insert(key.clone()) {
                     return Err(invalid(format!(
                         "{file}: duplicate interface {name}"
@@ -151,6 +312,12 @@ impl Combined {
                 }
                 normalize_ports(file, &mut iface)?;
                 expand_empty_ovsdb(&mut iface);
+                self.iface_sources.record(
+                    file,
+                    (name.clone(), userspace),
+                    kind,
+                    &iface,
+                );
                 let label = match &key.1 {
                     Some(t) => format!("interface {name} ({t})"),
                     None => format!("interface {name}"),
@@ -217,8 +384,11 @@ impl Combined {
                 self.mappings.into_values().map(Value::Object).collect(),
             );
         }
-        serde_json::from_value(Value::Object(self.state))
-            .map_err(|e| invalid(e.to_string()))
+        let mut state: NetworkState =
+            serde_json::from_value(Value::Object(self.state))
+                .map_err(|e| invalid(e.to_string()))?;
+        state.interfaces.combined_sources = Some(self.iface_sources);
+        Ok(state)
     }
 }
 

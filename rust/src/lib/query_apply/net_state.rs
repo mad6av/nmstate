@@ -169,6 +169,12 @@ impl NetworkState {
     /// Apply the `NetworkState`.
     /// Only available for feature `query_apply`.
     pub async fn apply_async(&self) -> Result<(), NmstateError> {
+        if self.kernel_only && self.interfaces.combined_sources.is_some() {
+            return Err(NmstateError::new(
+                ErrorKind::InvalidArgument,
+                "Combined apply requires a NetworkManager checkpoint".into(),
+            ));
+        }
         if self.override_iface {
             log::warn!(
                 "override_iface is deprecated; specify interface settings \
@@ -255,6 +261,17 @@ impl NetworkState {
                 NetworkStateMode::Apply,
                 self.memory_only,
             )?);
+        } else if self.interfaces.combined_sources.is_some() {
+            // Check the topology before changing the PF. The full merge
+            // below repeats validation with the actual VF devices.
+            let mut current = cur_net_state.interfaces.clone();
+            self.interfaces.use_pseudo_sriov_vf_name(&mut current);
+            MergedInterfaces::new(
+                self.interfaces.clone(),
+                current,
+                NetworkStateMode::Apply,
+                self.memory_only,
+            )?;
         }
 
         let timeout = if let Some(t) = self.timeout {

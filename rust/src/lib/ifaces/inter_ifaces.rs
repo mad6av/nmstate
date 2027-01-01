@@ -9,7 +9,7 @@ use serde::{
 use crate::{
     ErrorKind, EthernetInterface, Interface, InterfaceIdentifier,
     InterfaceState, InterfaceType, MergedInterface, NetworkStateMode,
-    NmstateError, SrIovVfRef,
+    NmstateError, SrIovVfRef, combine::CombinedSources,
 };
 
 // The max loop count for Interfaces.set_ifaces_up_priority()
@@ -33,7 +33,7 @@ const COPY_MAC_ALLOWED_IFACE_TYPES: [InterfaceType; 3] = [
 /// complex nested interface(e.g. bridge over bond over vlan of eth1), the
 /// supported maximum nest level is 4 like previous example.  For 5+ nested
 /// level, you need to place controller interface before its ports.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Eq)]
 #[non_exhaustive]
 pub struct Interfaces {
     pub(crate) kernel_ifaces: HashMap<String, Interface>,
@@ -41,6 +41,17 @@ pub struct Interfaces {
     // The insert_order is allowing user to provided ordered interface
     // to support 5+ nested dependency.
     pub(crate) insert_order: Vec<(String, InterfaceType)>,
+    // Only set by NetworkState::combine. File names are diagnostic context,
+    // not part of the serialized state or interface equality.
+    pub(crate) combined_sources: Option<CombinedSources>,
+}
+
+impl PartialEq for Interfaces {
+    fn eq(&self, other: &Self) -> bool {
+        self.kernel_ifaces == other.kernel_ifaces
+            && self.user_ifaces == other.user_ifaces
+            && self.insert_order == other.insert_order
+    }
 }
 
 impl<'de> Deserialize<'de> for Interfaces {
@@ -851,6 +862,18 @@ impl MergedInterfaces {
             log::info!("Ignoring interface {iface_name} type {iface_type}");
         }
 
+        let existing_ignored: HashSet<String> = ignored_ifaces
+            .iter()
+            .filter(|(name, kind)| {
+                !kind.is_userspace()
+                    && current.kernel_ifaces.get(name).is_some_and(|iface| {
+                        !iface.is_absent()
+                            && !(iface.is_down() && iface.is_virtual())
+                    })
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+
         desired.remove_ignored_ifaces(ignored_ifaces.as_slice());
         current.remove_ignored_ifaces(ignored_ifaces.as_slice());
 
@@ -915,7 +938,7 @@ impl MergedInterfaces {
             iface_name_search,
         };
 
-        ret.process()?;
+        ret.process(desired.combined_sources.as_ref(), &existing_ignored)?;
 
         Ok(ret)
     }
@@ -951,7 +974,11 @@ impl MergedInterfaces {
     }
 
     // Contains all the smart modifications, validations among interfaces
-    fn process(&mut self) -> Result<(), NmstateError> {
+    fn process(
+        &mut self,
+        sources: Option<&CombinedSources>,
+        existing_ignored: &HashSet<String>,
+    ) -> Result<(), NmstateError> {
         // Must run before the allow-extra-ports processing, which removes
         // from the current state any port missing in the desired port list.
         self.ensure_ovs_local_port()?;
@@ -964,8 +991,14 @@ impl MergedInterfaces {
         self.validate_sriov_vf_references()?;
         self.resolve_port_name_ref()?;
         self.resolve_parent_name_ref()?;
+        if let Some(sources) = sources {
+            self.check_combined_ports(sources)?;
+        }
         self.handle_changed_ports()?;
         self.resolve_port_iface_controller_type()?;
+        if let Some(sources) = sources {
+            self.check_dependencies(sources, existing_ignored)?;
+        }
         self._set_up_priority()?;
         self.check_overbook_ports()?;
         self.check_infiniband_as_ports()?;
@@ -1604,6 +1637,16 @@ impl InterfaceNameSearch {
                 {
                     kernel_nics.insert(des_iface.name().to_string());
                 }
+            }
+            if iface.merged.is_up()
+                && let Interface::Ethernet(eth) = &iface.merged
+                && let Some(peer) = eth
+                    .veth
+                    .as_ref()
+                    .map(|v| v.peer.as_str())
+                    .filter(|p| !p.is_empty())
+            {
+                kernel_nics.insert(peer.to_string());
             }
         }
 
